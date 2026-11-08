@@ -57,18 +57,20 @@ an identical plan (and byte-for-byte mix given identical inputs).
 
 ### Config
 
-Libraries and the tj binary come from a conf file (created on demand),
-resolved in order: `$MICHACKA_CONF` → `$XDG_CONFIG_HOME/michacka.conf` →
-`~/.config/michacka.conf`:
+Libraries and the tj binary come from the central gram config — a single
+`~/.config/gram.conf`, the same file gram reads (path override: `$GRAM_CONF`):
 
 ```ini
-mus=~/recordings              # music library
-fld=/mnt/data/recordings/field  # field-recording library
-img=~/Dcim                   # photo library for the slideshow
+mus=~/recordings              # music library (required)
+fld=/mnt/data/recordings/field  # field-recording library (required)
+img=~/Dcim                   # photo library for the slideshow (optional)
 tj=tj/tj                      # renderer; env MICHACKA_TJ overrides this line
 ```
 
-Missing file → built-in defaults. Unknown keys abort with the line number.
+The file also carries gram's `vid=` and `img=` keys — michacka accepts and
+ignores them. There are no built-in path defaults; a missing `mus=`/`fld=`
+(no `$GRAM_MUS`/`$GRAM_FLD` env override either) is an error. Unknown keys
+abort with the line number.
 The tj path resolves in order: `MICHACKA_TJ` env → conf → `tj/tj` submodule
 (auto-built) → sibling checkouts.
 
@@ -88,6 +90,8 @@ The tj path resolves in order: `MICHACKA_TJ` env → conf → `tj/tj` submodule
 | `--no-slide` | | no slideshow video | off |
 | `--slide-only` | | slides from an existing `<prefix>_mix.wav`, no audio render | off |
 | `--dry-run` | `-n` | write EDLs only, no audio | off |
+
+Every value flag also accepts the `--flag=value` form (`--parts=3`, `--len=90s`, `--out=x`).
 
 ### Styles
 

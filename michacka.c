@@ -1281,16 +1281,22 @@ static double parse_len(const char *s)
 static void load_conf(Cfg *cfg)
 {
     char path[1024];
-    const char *ovr = getenv("MICHACKA_CONF");
+    const char *ovr = getenv("GRAM_CONF");
+    if (!ovr || !ovr[0])
+        ovr = getenv("MICHACKA_CONF");
     if (ovr && ovr[0])
         snprintf(path, sizeof(path), "%s", ovr);
     else {
         const char *xdg = getenv("XDG_CONFIG_HOME");
-        if (xdg && xdg[0])
-            snprintf(path, sizeof(path), "%s/michacka.conf", xdg);
-        else {
+        if (xdg && xdg[0]) {
+            snprintf(path, sizeof(path), "%s/gram.conf", xdg);
+            if (access(path, R_OK) != 0)
+                snprintf(path, sizeof(path), "%s/michacka.conf", xdg);
+        } else {
             const char *home = getenv("HOME");
-            snprintf(path, sizeof(path), "%s/.config/michacka.conf", home ? home : ".");
+            snprintf(path, sizeof(path), "%s/.config/gram.conf", home ? home : ".");
+            if (access(path, R_OK) != 0)
+                snprintf(path, sizeof(path), "%s/.config/michacka.conf", home ? home : ".");
         }
     }
     FILE *fp = fopen(path, "r");
@@ -1318,7 +1324,8 @@ static void load_conf(Cfg *cfg)
         else if (strcmp(key, "fld") == 0) cfg->fld_dir = xstrdup(exp);
         else if (strcmp(key, "tj") == 0) snprintf(cfg->tj_path, sizeof(cfg->tj_path), "%s", exp);
         else if (strcmp(key, "img") == 0) cfg->img_dir = xstrdup(exp);
-        else die("%s:%d: unknown key '%s' (expected mus|fld|img|tj)", path, ln, key);
+        else if (strcmp(key, "vid") == 0) { /* gram key, unused here */ }
+        else die("%s:%d: unknown key '%s' (expected mus|fld|img|tj|vid)", path, ln, key);
     }
     fclose(fp);
 }
@@ -1349,12 +1356,15 @@ static void usage(const char *prog)
             "      --slide-only  slides for an existing <prefix>_mix.wav, no audio render\n"
             "  -n, --dry-run     plan + write EDLs only, no audio\n"
             "  -h, --help        this help\n"
+            "  every value flag also accepts the --flag=value form\n"
             "\n"
-            "Config ~/.config/michacka.conf (key=value):\n"
-            "  mus=DIR           music library (default ~/recordings)\n"
-            "  fld=DIR           field-recording library (default /mnt/data/recordings/field)\n"
+            "Central config ~/.config/gram.conf (key=value; env GRAM_CONF overrides\n"
+            "the path; env GRAM_MUS / GRAM_FLD override individual keys):\n"
+            "  mus=DIR           music library (required)\n"
+            "  fld=DIR           field-recording library (required)\n"
             "  img=DIR           photo library for slides (default ~/Dcim)\n"
-            "  tj=PATH           tj renderer (default tj/ submodule; env MICHACKA_TJ wins)\n",
+            "  tj=PATH           tj renderer (default tj/ submodule; env MICHACKA_TJ wins)\n"
+            "  vid=DIR           gram key, accepted and ignored here\n",
             prog);
 }
 
@@ -1383,6 +1393,19 @@ int main(int argc, char *argv[])
         } else if (strcmp(a, "--out") == 0 || strcmp(a, "-o") == 0) {
             if (i + 1 >= argc) die("--out/-o requires a prefix");
             snprintf(cfg.out_prefix, sizeof(cfg.out_prefix), "%s", argv[++i]);
+        } else if (strncmp(a, "--parts=", 8) == 0) {
+            const char *v = a + 8;
+            if (!*v) die("--parts/-p requires a value");
+            cfg.parts = atoi(v);
+        } else if (strncmp(a, "--len=", 6) == 0) {
+            const char *v = a + 6;
+            cfg.len = parse_len(v);
+            if (cfg.len < 1 || cfg.len > 86400)
+                die("invalid length '%s' (try e.g. 600 | 90s | 15min | 1h30m; max 86400)", v);
+        } else if (strncmp(a, "--out=", 6) == 0) {
+            const char *v = a + 6;
+            if (!*v) die("--out/-o requires a prefix");
+            snprintf(cfg.out_prefix, sizeof(cfg.out_prefix), "%s", v);
         } else if (strcmp(a, "--slide") == 0 || strcmp(a, "-s") == 0) {
             if (i + 1 >= argc) die("--slide/-s requires a value");
             const char *sv = argv[i + 1];
@@ -1462,11 +1485,21 @@ int main(int argc, char *argv[])
 
     char home_mus[1024];
     if (!cfg.mus_dir) {
-        const char *home = getenv("HOME");
-        snprintf(home_mus, sizeof(home_mus), "%s/recordings", home ? home : ".");
-        cfg.mus_dir = home_mus;
+        const char *e = getenv("GRAM_MUS");
+        if (!e || !e[0]) e = getenv("MICHACKA_MUS");
+        if (e && e[0]) cfg.mus_dir = e;
+        else {
+            const char *home = getenv("HOME");
+            snprintf(home_mus, sizeof(home_mus), "%s/recordings", home ? home : ".");
+            cfg.mus_dir = home_mus;
+        }
     }
-    if (!cfg.fld_dir) cfg.fld_dir = "/mnt/data/recordings/field";
+    if (!cfg.fld_dir) {
+        const char *e = getenv("GRAM_FLD");
+        if (!e || !e[0]) e = getenv("MICHACKA_FLD");
+        if (e && e[0]) cfg.fld_dir = e;
+        else cfg.fld_dir = "/mnt/data/recordings/field";
+    }
 
     char home_img[1024];
     if (!cfg.img_dir) {

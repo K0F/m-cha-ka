@@ -36,6 +36,15 @@ scan libraries → tj analyze → classify texture → plan movements → EDLs �
    1440p) automatically. The video opens with a "Kof YY" title in the Gomotor
    font (found in `~/.fonts`, `~/.local/share/fonts`, or `~/src/gomotor`;
    override with `MICHACKA_TITLE_FONT`).
+7. **Video overlay** — scans a video library, plans a fast-cut montage that
+   fills the whole mix, and layers it with the ffmpeg `overlay` effect: every
+   `--vidcut` seconds (default 2 s) the base clip hard-cuts to a new source
+   while `--vidlayers` inset clips (default 2) play in randomly chosen corners
+   at 70% opacity. Output is `932x576` at `50 fps`; sources are scaled to fit
+   with pillarbox/letterbox bars. `--video N` caps the distinct videos used.
+   Sources are picked by the same seeded RNG as the music, so a seed redraws
+   the identical overlay. `--video-only` renders an overlay for an existing
+   `<prefix>_mix.wav` without re-rendering audio.
 
 Default runs are 10 minutes (one 600 s movement); `--parts N` extends a style
 into its full multi-movement arc, and `--len DUR` sets the per-movement
@@ -64,6 +73,7 @@ Libraries and the tj binary come from the central gram config — a single
 mus=~/recordings              # music library (required)
 fld=/mnt/data/recordings/field  # field-recording library (required)
 img=~/Dcim                   # photo library for the slideshow (optional)
+vid=~/videos                 # video library for the overlay montage (optional)
 tj=tj/tj                      # renderer; env MICHACKA_TJ overrides this line
 ```
 
@@ -89,6 +99,11 @@ The tj path resolves in order: `MICHACKA_TJ` env → conf → `tj/tj` submodule
 | `--slide-mb MB` | `-m MB` | 2-pass VBR fill the slideshow mp4 to MB MB | unlimited |
 | `--no-slide` | | no slideshow video | off |
 | `--slide-only` | | slides from an existing `<prefix>_mix.wav`, no audio render | off |
+| `--video N` | `-v N` | cap distinct videos in the overlay montage (`0`/`--no-video` disables); default uses every video in the `vid` library, montage fills the mix length | off |
+| `--vidlayers N` | | overlay inset clips per cut of the montage (1–3) | 2 |
+| `--vidcut SEC` | | seconds per cut of the video montage (0.2–60) | 2.0 |
+| `--no-video` | | no video overlay | — |
+| `--video-only` | | video overlay for an existing `<prefix>_mix.wav`, no audio render | off |
 | `--dry-run` | `-n` | write EDLs only, no audio | off |
 
 Every value flag also accepts the `--flag=value` form (`--parts=3`, `--len=90s`, `--out=x`).
@@ -131,6 +146,9 @@ Quick smoke test without audio:
 ./michacka drift --parts 2 --len "45min"   # 2 x 45 min movements
 ./michacka day --len 90s                   # ~90 s mix + rapid full-window slideshow
 ./michacka day 42 --len 90s --slide-mb 10  # fill a ~10 MB mp4 with all recent photos
+./michacka day 7 --len 3min --video        # 3-min mix + fast-cut video overlay from the vid library
+./michacka storm 9 --len 2min --video 12 --vidlayers 3 --vidcut 1.5  # dense, capped source pool
+./michacka --video-only                    # overlay for the last run's mix, no audio render
 ./michacka --dense 2 --slide 25 --slide-mb 10  # denser (2x) mix, up to 25 photos
 ./michacka --slide-only                   # render slides + mp4 for the last run's mix
 ```
@@ -141,8 +159,10 @@ Per run with prefix `P`, after automatic cleanup only these remain:
 
 - `P_partNN_{music,field}.edl` — human-readable plans, reusable as tj input
 - `P_slides.edl` — the slideshow plan (day-sorted photos, frames per slide)
+- `P_vids.edl` — the video overlay plan (segment, source, in-point, corner per layer)
 - `P_mix.{wav,flac,mp3}` — final concatenation and exports
 - `P_slides.mp4` — rapid-cut (7-frame, no-transition) montage muxed with the mix
+- `P_vids.mp4` — fast-cut layered video overlay (932x576 @ 50 fps) muxed with the mix
 
 ## Requirements
 
@@ -151,7 +171,7 @@ Per run with prefix `P`, after automatic cleanup only these remain:
   (`git clone --recursive` once, or `git submodule update --init`)
 - `ffmpeg`, `ffprobe`; tj's beat/key features additionally need
   `soundstretch`, `keyfinder-cli`, `aubioonset`
-- `ffmpeg` with `libx264` only if you use `--slide` (slideshow video output)
+- `ffmpeg` with `libx264` only if you use `--slide` or `--video` (video output)
 
 ### Termux (Android)
 

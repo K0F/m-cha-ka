@@ -101,6 +101,25 @@ static void test_has_img_ext(void)
     CHECK(!has_img_ext("jpg"));
 }
 
+static void test_has_video_ext(void)
+{
+    CHECK(has_video_ext("x.mp4"));
+    CHECK(has_video_ext("x.MOV"));
+    CHECK(has_video_ext("a/b/c.mkv"));
+    CHECK(has_video_ext("x.webm"));
+    CHECK(has_video_ext("x.m4v"));
+    CHECK(has_video_ext("x.avi"));
+    CHECK(has_video_ext("x.dv"));
+    CHECK(has_video_ext("x.mpg"));
+    CHECK(has_video_ext("x.ts"));
+    CHECK(has_video_ext("x.wmv"));
+    CHECK(!has_video_ext("x.wav"));
+    CHECK(!has_video_ext("x.jpg"));
+    CHECK(!has_video_ext("video"));
+    CHECK(!has_video_ext("videomp4"));
+    CHECK(!has_video_ext(".mp4"));
+}
+
 static void test_sh_quote(void)
 {
     char q[256];
@@ -427,6 +446,85 @@ static void test_slide_plan_underfill(void)
     free(imgs.v);
 }
 
+static void test_plan_vids(void)
+{
+    VidLib lib = { 0 };
+    enum { NV = 12 };
+    lib.v = xmalloc(sizeof(VidClip) * (size_t)NV);
+    lib.cap = NV;
+    for (int i = 0; i < NV; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/cam/vid%02d.mp4", i);
+        lib.v[i].path = xstrdup(path);
+        lib.v[i].dur = 40.0 + (double)i;
+    }
+    lib.n = NV;
+
+    VidPlan a, b, c;
+    rng_state = 555;
+    plan_vids(&a, &lib, 8, 2.0, 90.0, 2);
+    rng_state = 555;
+    plan_vids(&b, &lib, 8, 2.0, 90.0, 2);
+    rng_state = 556;
+    plan_vids(&c, &lib, 8, 2.0, 90.0, 2);
+
+    CHECK(a.n == 45);
+    CHECK_CLOSE(a.cut, 2.0);
+    CHECK_CLOSE(a.total, 90.0);
+    CHECK(a.lib.n == 8);
+    for (int i = 0; i < a.n; i++) {
+        const VidMove *mv = &a.v[i];
+        CHECK(mv->base.src >= 0 && mv->base.src < a.lib.n);
+        CHECK(mv->base.in >= 0.0 && mv->base.in <= a.lib.v[mv->base.src].dur);
+        CHECK(mv->layers >= 1 && mv->layers <= 2);
+        for (int j = 0; j < mv->layers; j++) {
+            CHECK(mv->ov[j].src >= 0 && mv->ov[j].src < a.lib.n);
+            CHECK(mv->ov[j].in >= 0.0 && mv->ov[j].in <= a.lib.v[mv->ov[j].src].dur);
+            CHECK(mv->corner[j] >= 0 && mv->corner[j] <= 3);
+        }
+        CHECK(mv->base.src == b.v[i].base.src);
+        CHECK(mv->base.in == b.v[i].base.in);
+        CHECK(mv->layers == b.v[i].layers);
+        for (int j = 0; j < mv->layers; j++) {
+            CHECK(mv->ov[j].src == b.v[i].ov[j].src);
+            CHECK(mv->ov[j].in == b.v[i].ov[j].in);
+            CHECK(mv->corner[j] == b.v[i].corner[j]);
+        }
+    }
+    vid_plan_free(&a);
+    vid_plan_free(&b);
+    vid_plan_free(&c);
+
+    VidPlan empty;
+    plan_vids(&empty, &lib, 8, 2.0, 0.0, 2);
+    CHECK(empty.n == 0 && empty.v == NULL && empty.lib.n == 0);
+    vid_plan_free(&empty);
+
+    for (int i = 0; i < lib.n; i++) free(lib.v[i].path);
+    free(lib.v);
+
+    VidPlan tiny;
+    VidLib one = { 0 };
+    one.v = xmalloc(sizeof(VidClip));
+    one.cap = 1;
+    one.v[0].path = xstrdup("/only/a.mp4");
+    one.v[0].dur = 10.0;
+    one.n = 1;
+    rng_state = 42;
+    plan_vids(&tiny, &one, 1, 2.0, 60.0, 2);
+    CHECK(tiny.n == 30);
+    CHECK(tiny.lib.n == 1);
+    for (int i = 0; i < tiny.n; i++) {
+        CHECK(tiny.v[i].base.src == 0);
+        CHECK(tiny.v[i].layers == 1);
+        CHECK(tiny.v[i].ov[0].src == 0);
+        CHECK(tiny.v[i].base.in + tiny.cut <= 10.0001);
+    }
+    vid_plan_free(&tiny);
+    free(one.v[0].path);
+    free(one.v);
+}
+
 static void test_style_defaults(void)
 {
     for (size_t i = 0; i < sizeof(STYLES) / sizeof(STYLES[0]); i++) {
@@ -633,6 +731,18 @@ static void test_cli(void)
     CHECK(run_cli("--slide-only") != 0);
     CHECK(run_cli("--slide-only --dry-run") != 0);
     CHECK(run_cli("--slide-only --dry-run --out /nonexistent_dir/zz") != 0);
+    CHECK(run_cli("--video abc") != 0);
+    CHECK(run_cli("--vidlayers") != 0);
+    CHECK(run_cli("--vidlayers 0") != 0);
+    CHECK(run_cli("--vidlayers 4") != 0);
+    CHECK(run_cli("--vidlayers abc") != 0);
+    CHECK(run_cli("--vidcut") != 0);
+    CHECK(run_cli("--vidcut 0.1") != 0);
+    CHECK(run_cli("--vidcut 61") != 0);
+    CHECK(run_cli("--vidcut abc") != 0);
+    CHECK(run_cli("-v --vidlayers 1 --vidcut abc") != 0);
+    CHECK(run_cli("--video-only --dry-run") != 0);
+    CHECK(run_cli("--video-only --dry-run --out /nonexistent_dir/zz") != 0);
 }
 
 static void test_cli_slide_dryrun(void)
@@ -674,6 +784,44 @@ static void test_cli_slide_dryrun(void)
     system("rm -rf test_slide_env test_slide_out_*");
 }
 
+static void test_cli_video_dryrun(void)
+{
+    system("rm -rf test_vid_env && mkdir -p test_vid_env/mus test_vid_env/fld test_vid_env/img "
+           "test_vid_env/vid test_vid_env/.config");
+    system("touch test_vid_env/mus/a.wav test_vid_env/fld/b.wav");
+    system("printf 'notreallyavideo' > test_vid_env/vid/clip.mp4");
+    system("echo \"mus=$PWD/test_vid_env/mus\" > test_vid_env/.config/michacka.conf && "
+           "echo \"fld=$PWD/test_vid_env/fld\" >> test_vid_env/.config/michacka.conf && "
+           "echo \"img=$PWD/test_vid_env/img\" >> test_vid_env/.config/michacka.conf && "
+           "echo \"vid=$PWD/test_vid_env/vid\" >> test_vid_env/.config/michacka.conf");
+
+    const char *base =
+        "MICHACKA_CONF=\"$PWD/test_vid_env/.config/michacka.conf\" "
+        "./michacka day 1 --parts 1 --len 1s --dry-run %s --out test_vid_out >/dev/null 2>&1";
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), base, "--video 1");
+    CHECK(run_system_ok(cmd));
+    CHECK(access("test_vid_out_vids.edl", F_OK) == 0);
+    CHECK(access("test_vid_out_part01_music.edl", F_OK) == 0);
+
+    snprintf(cmd, sizeof(cmd), base, "--video --vidlayers 1 --vidcut 1.0");
+    system("rm -f test_vid_out_vids.edl");
+    CHECK(run_system_ok(cmd));
+    CHECK(access("test_vid_out_vids.edl", F_OK) == 0);
+
+    snprintf(cmd, sizeof(cmd), base, "-v 0");
+    system("rm -f test_vid_out_vids.edl");
+    CHECK(run_system_ok(cmd));
+    CHECK(access("test_vid_out_vids.edl", F_OK) == 0);
+
+    snprintf(cmd, sizeof(cmd), base, "--no-video");
+    system("rm -f test_vid_out_vids.edl");
+    CHECK(run_system_ok(cmd));
+    CHECK(access("test_vid_out_vids.edl", F_OK) != 0);
+
+    system("rm -rf test_vid_env test_vid_out_*");
+}
+
 int main(void)
 {
     test_clampd();
@@ -682,6 +830,7 @@ int main(void)
     test_shuffle_is_permutation();
     test_has_audio_ext();
     test_has_img_ext();
+    test_has_video_ext();
     test_sh_quote();
     test_path_tail();
     test_role_for();
@@ -702,10 +851,12 @@ int main(void)
     test_plan_slides_deterministic();
     test_plan_slides_sample_day();
     test_slide_plan_underfill();
+    test_plan_vids();
     test_title_text();
     test_title_font();
     test_cli();
     test_cli_slide_dryrun();
+    test_cli_video_dryrun();
 
     printf("%d/%d checks passed\n", checks_run - checks_failed, checks_run);
     return checks_failed ? 1 : 0;

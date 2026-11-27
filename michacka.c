@@ -85,6 +85,7 @@ typedef struct {
     const char *mus_dir;
     const char *fld_dir;
     const char *img_dir;
+    const char *vid_dir;
     char tj_path[1024];
     char out_prefix[512];
     int dry_run;
@@ -93,6 +94,10 @@ typedef struct {
     double slide_max_mb;
     int slide_days;
     int dense;
+    int video;
+    int video_only;
+    double vidcut;
+    int vidlayers;
 } Cfg;
 
 static void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
@@ -180,6 +185,19 @@ static int has_audio_ext(const char *name)
 static int has_img_ext(const char *name)
 {
     static const char *exts[] = { ".jpg", ".jpeg", ".png", ".webp" };
+    size_t len = strlen(name);
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        size_t el = strlen(exts[i]);
+        if (len > el && strcasecmp(name + len - el, exts[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int has_video_ext(const char *name)
+{
+    static const char *exts[] = { ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi",
+                                  ".dv", ".flv", ".mpg", ".mpeg", ".ts", ".wmv",
+                                  ".mts", ".m2ts" };
     size_t len = strlen(name);
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
         size_t el = strlen(exts[i]);
@@ -1239,6 +1257,419 @@ static int run_slides_only(const Cfg *cfg, int want)
     return 0;
 }
 
+#define VID_W 932
+#define VID_H 576
+#define VID_FPS 50
+#define VID_CUT_DEFAULT 2.0
+#define VID_LAYERS_DEFAULT 2
+#define VID_OVERLAY_MARGIN 8
+#define VID_INSET_W (VID_W / 3)      /* 310 */
+#define VID_INSET_H (VID_H / 3)      /* 192 */
+
+typedef struct {
+    char *path;
+    double dur;
+} VidClip;
+
+typedef struct {
+    VidClip *v;
+    int n, cap;
+} VidLib;
+
+typedef struct {
+    int src;
+    double in;
+} VidRef;
+
+typedef struct {
+    VidRef base;
+    int layers;
+    VidRef *ov;
+    int *corner;
+} VidMove;
+
+typedef struct {
+    VidLib lib;
+    VidMove *v;
+    int n;
+    double cut;
+    double total;
+} VidPlan;
+
+static void vidlib_free(VidLib *vl)
+{
+    for (int i = 0; i < vl->n; i++) free(vl->v[i].path);
+    free(vl->v);
+    vl->v = NULL;
+    vl->n = 0;
+    vl->cap = 0;
+}
+
+static void load_videos(VidLib *vl, const char *dir)
+{
+    PathList pl = { 0 };
+    scan_dir_rec(dir, &pl.v, &pl.n, &pl.cap, has_video_ext);
+    if (pl.n == 0) {
+        fprintf(stderr, "michacka: warning: no videos found in %s, video overlay skipped\n", dir);
+        return;
+    }
+    {
+        struct { const char *name; off_t size; } *seen = NULL;
+        int sn = 0, scap = 0, dupes = 0;
+        char **dst = NULL;
+        int dn = 0, dcap = 0;
+        for (int i = 0; i < pl.n; i++) {
+            struct stat si;
+            off_t sz = (off_t)-1;
+            const char *base = path_tail(pl.v[i]);
+            int skip = 0;
+            if (stat(pl.v[i], &si) == 0) sz = si.st_size;
+            for (int j = 0; j < sn; j++)
+                if (strcmp(seen[j].name, base) == 0 && seen[j].size == sz) {
+                    skip = 1;
+                    break;
+                }
+            if (skip) {
+                free(pl.v[i]);
+                dupes++;
+                continue;
+            }
+            if (sn == scap) {
+                scap = scap ? scap * 2 : 64;
+                seen = xrealloc(seen, (size_t)scap * sizeof(*seen));
+            }
+            seen[sn].name = base;
+            seen[sn].size = sz;
+            sn++;
+            push_path(&dst, &dn, &dcap, pl.v[i]);
+        }
+        free(pl.v);
+        pl.v = dst;
+        pl.n = dn;
+        pl.cap = dcap;
+        free(seen);
+        if (dupes > 0) printf("  videos: %d duplicate copy(ies) dropped\n", dupes);
+    }
+    if (pl.n > 300) {
+        int *idx = xmalloc(sizeof(int) * (size_t)pl.n);
+        for (int i = 0; i < pl.n; i++) idx[i] = i;
+        shuffle_ints(idx, pl.n);
+        for (int i = 0; i < 300; i++) {
+            char *tmp = pl.v[i];
+            pl.v[i] = pl.v[idx[i]];
+            pl.v[idx[i]] = tmp;
+        }
+        free(idx);
+        for (int i = 300; i < pl.n; i++) free(pl.v[i]);
+        pl.n = 300;
+    }
+    vl->v = xmalloc(sizeof(VidClip) * (size_t)pl.n);
+    vl->n = 0;
+    vl->cap = pl.n;
+    for (int i = 0; i < pl.n; i++) {
+        double d = ffprobe_duration_file(pl.v[i]);
+        if (d <= 0.0) d = 5.0;
+        vl->v[vl->n].path = pl.v[i];
+        vl->v[vl->n].dur = d;
+        vl->n++;
+    }
+    free(pl.v);
+    printf("  videos: %d source(s)\n", vl->n);
+}
+
+static double vid_pick_in(double dur, double cut)
+{
+    double maxin = dur - cut;
+    if (maxin < 0.0) maxin = 0.0;
+    return rnd_range(0.0, maxin);
+}
+
+static int idx_in(int *a, int n, int v)
+{
+    for (int i = 0; i < n; i++)
+        if (a[i] == v) return 1;
+    return 0;
+}
+
+/* Fast-cut layered plan: the session is split into `n = ceil(total/cut)`
+ * segments; each segment shows one base clip full-frame plus `layers` inset
+ * clips overlaid in randomly chosen corners.  Sources are picked by the seeded
+ * RNG (base never repeats), slices land at random in-points. */
+static void plan_vids(VidPlan *p, const VidLib *lib, int want, double cut,
+                      double total, int layers)
+{
+    p->lib.v = NULL;
+    p->lib.n = 0;
+    p->lib.cap = 0;
+    p->v = NULL;
+    p->n = 0;
+    p->cut = cut;
+    p->total = total;
+    if (!lib || lib->n < 1 || total <= 0.0) return;
+    int m = lib->n;
+    int s = want > 0 && want < m ? want : m;
+    int *pool = xmalloc(sizeof(int) * (size_t)s);
+    for (int i = 0; i < s; i++) pool[i] = i;
+    shuffle_ints(pool, s);
+    int nsegs = (int)ceil(total / cut);
+    if (nsegs < 1) nsegs = 1;
+    int nl = layers < 1 ? 1 : (layers > 3 ? 3 : layers);
+
+    p->lib.v = xmalloc(sizeof(VidClip) * (size_t)s);
+    p->lib.cap = s;
+    p->lib.n = s;
+    for (int i = 0; i < s; i++) {
+        p->lib.v[i].path = xstrdup(lib->v[pool[i]].path);
+        p->lib.v[i].dur = lib->v[pool[i]].dur;
+    }
+    free(pool);
+
+    p->v = xmalloc(sizeof(VidMove) * (size_t)nsegs);
+    p->n = nsegs;
+    int prev = -1;
+    for (int i = 0; i < nsegs; i++) {
+        VidMove *mv = &p->v[i];
+        int sel = (int)(rnd_next() % (uint64_t)s);
+        if (s > 1) while (sel == prev) sel = (sel + 1) % s;
+        prev = sel;
+        mv->base.src = sel;
+        mv->base.in = vid_pick_in(p->lib.v[sel].dur, cut);
+        int usable = s - 1;
+        if (usable < 1) usable = s;
+        int got = nl <= usable ? nl : usable;
+        mv->layers = got;
+        mv->ov = xmalloc(sizeof(VidRef) * (size_t)got);
+        mv->corner = xmalloc(sizeof(int) * (size_t)got);
+        int corners[4] = { 0, 1, 2, 3 };
+        shuffle_ints(corners, 4);
+        int used[3];
+        int nu = 0;
+        for (int j = 0; j < got; j++) {
+            int o;
+            if (s - 1 >= got) {
+                do {
+                    o = (int)(rnd_next() % (uint64_t)s);
+                } while (o == sel || idx_in(used, nu, o));
+            } else {
+                do {
+                    o = (int)(rnd_next() % (uint64_t)s);
+                } while (idx_in(used, nu, o));
+                if (o == sel && s > 1) o = (o + 1) % s;
+            }
+            used[nu++] = o;
+            mv->ov[j].src = o;
+            mv->ov[j].in = vid_pick_in(p->lib.v[o].dur, cut);
+            mv->corner[j] = corners[j];
+        }
+    }
+}
+
+static void vid_plan_free(VidPlan *p)
+{
+    for (int i = 0; i < p->n; i++) {
+        free(p->v[i].ov);
+        free(p->v[i].corner);
+    }
+    free(p->v);
+    p->v = NULL;
+    p->n = 0;
+    vidlib_free(&p->lib);
+}
+
+static void write_vid_plan(const Cfg *cfg, const VidPlan *p)
+{
+    char path[700];
+    snprintf(path, sizeof(path), "%s_vids.edl", cfg->out_prefix);
+    FILE *fp = fopen(path, "w");
+    if (!fp) die("cannot write %s: %s", path, strerror(errno));
+    fprintf(fp, "# michacka video overlay plan: %d segments x %.2fs (%.1f s), %d sources, %dx%d @ %dfps\n",
+            p->n, p->cut, p->total, p->lib.n, VID_W, VID_H, VID_FPS);
+    for (int i = 0; i < p->n; i++) {
+        const VidMove *mv = &p->v[i];
+        fprintf(fp, "seg%04d dur%.2f base %s@%.2f",
+                i + 1, p->cut, p->lib.v[mv->base.src].path, mv->base.in);
+        for (int j = 0; j < mv->layers; j++)
+            fprintf(fp, " +ov %s@%.2f@corner%d",
+                    p->lib.v[mv->ov[j].src].path, mv->ov[j].in, mv->corner[j]);
+        fprintf(fp, "\n");
+    }
+    fclose(fp);
+}
+
+static void render_vids(const Cfg *cfg, const VidPlan *p)
+{
+    char out[700], qout[760], mix[700], qmix[760];
+    snprintf(out, sizeof(out), "%s_vids.mp4", cfg->out_prefix);
+    sh_quote(qout, sizeof(qout), out);
+    snprintf(mix, sizeof(mix), "%s_mix.wav", cfg->out_prefix);
+    sh_quote(qmix, sizeof(qmix), mix);
+
+    int ns = p->lib.n;
+    int nsegs = p->n;
+    int nmix = ns;
+
+    int *cnt = xmalloc(sizeof(int) * (size_t)ns);
+    double *minin = xmalloc(sizeof(double) * (size_t)ns);
+    for (int i = 0; i < ns; i++) {
+        cnt[i] = 0;
+        minin[i] = 1e300;
+    }
+    for (int i = 0; i < nsegs; i++) {
+        const VidMove *mv = &p->v[i];
+        cnt[mv->base.src]++;
+        if (mv->base.in < minin[mv->base.src]) minin[mv->base.src] = mv->base.in;
+        for (int j = 0; j < mv->layers; j++) {
+            cnt[mv->ov[j].src]++;
+            if (mv->ov[j].in < minin[mv->ov[j].src]) minin[mv->ov[j].src] = mv->ov[j].in;
+        }
+    }
+
+    char *base = xmalloc(CMDFULL_CAP);
+    size_t off = 0;
+    cat_cmd(base, CMDFULL_CAP, &off, "ffmpeg -v error -y");
+    for (int i = 0; i < ns; i++) {
+        char q[2100];
+        sh_quote(q, sizeof(q), p->lib.v[i].path);
+        if (minin[i] < 1e299 && minin[i] > 1.0)
+            cat_cmd(base, CMDFULL_CAP, &off, " -ss %.3f", minin[i]);
+        cat_cmd(base, CMDFULL_CAP, &off, " -i %s", q);
+    }
+    cat_cmd(base, CMDFULL_CAP, &off, " -i %s", qmix);
+
+    cat_cmd(base, CMDFULL_CAP, &off, " -filter_complex \"");
+
+    for (int i = 0; i < ns; i++) {
+        if (cnt[i] < 1) continue;
+        if (cnt[i] == 1) {
+            cat_cmd(base, CMDFULL_CAP, &off,
+                    "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease,"
+                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[ds%d_0];",
+                    i, VID_FPS, VID_W, VID_H, VID_W, VID_H, i);
+        } else {
+            cat_cmd(base, CMDFULL_CAP, &off,
+                    "[%d:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease,"
+                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[bn%d];",
+                    i, VID_FPS, VID_W, VID_H, VID_W, VID_H, i);
+            cat_cmd(base, CMDFULL_CAP, &off, "[bn%d]split=%d", i, cnt[i]);
+            for (int k = 0; k < cnt[i]; k++)
+                cat_cmd(base, CMDFULL_CAP, &off, "[ds%d_%d]", i, k);
+            cat_cmd(base, CMDFULL_CAP, &off, ";");
+        }
+    }
+
+    int *next = xmalloc(sizeof(int) * (size_t)ns);
+    for (int i = 0; i < ns; i++) next[i] = 0;
+
+    for (int i = 0; i < nsegs; i++) {
+        const VidMove *mv = &p->v[i];
+        int s0 = mv->base.src;
+        double b0 = mv->base.in - minin[s0];
+        double b1 = b0 + p->cut;
+        cat_cmd(base, CMDFULL_CAP, &off,
+                "[ds%d_%d]trim=start=%.3f:end=%.3f,setpts=PTS-STARTPTS[b%d];",
+                s0, next[s0]++, b0, b1, i);
+        for (int j = 0; j < mv->layers; j++) {
+            int o = mv->ov[j].src;
+            double o0 = mv->ov[j].in - minin[o];
+            double o1 = o0 + p->cut;
+            cat_cmd(base, CMDFULL_CAP, &off,
+                    "[ds%d_%d]trim=start=%.3f:end=%.3f,setpts=PTS-STARTPTS,"
+                    "scale=%d:%d:force_original_aspect_ratio=decrease,"
+                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=rgba,"
+                    "colorchannelmixer=aa=0.7[ox%d_%d];",
+                    o, next[o]++, o0, o1, VID_INSET_W, VID_INSET_H,
+                    VID_INSET_W, VID_INSET_H, i, j);
+            int x = 0, y = 0;
+            switch (mv->corner[j]) {
+            case 0: x = VID_OVERLAY_MARGIN; y = VID_OVERLAY_MARGIN; break;
+            case 1: x = VID_W - VID_INSET_W - VID_OVERLAY_MARGIN; y = VID_OVERLAY_MARGIN; break;
+            case 2: x = VID_OVERLAY_MARGIN; y = VID_H - VID_INSET_H - VID_OVERLAY_MARGIN; break;
+            default: x = VID_W - VID_INSET_W - VID_OVERLAY_MARGIN;
+                y = VID_H - VID_INSET_H - VID_OVERLAY_MARGIN; break;
+            }
+            char inl[64], outl[64];
+            if (j == 0)
+                snprintf(inl, sizeof(inl), "[b%d]", i);
+            else
+                snprintf(inl, sizeof(inl), "[ov%d_%d]", i, j - 1);
+            snprintf(outl, sizeof(outl), "[ov%d_%d]", i, j);
+            cat_cmd(base, CMDFULL_CAP, &off, "%s[ox%d_%d]overlay=x=%d:y=%d%s;",
+                    inl, i, j, x, y, outl);
+        }
+        if (mv->layers > 0)
+            cat_cmd(base, CMDFULL_CAP, &off, "[ov%d_%d]format=yuv420p[seg%d];",
+                    i, mv->layers - 1, i);
+        else
+            cat_cmd(base, CMDFULL_CAP, &off, "[b%d]format=yuv420p[seg%d];", i, i);
+    }
+
+    cat_cmd(base, CMDFULL_CAP, &off, "[seg0]");
+    for (int i = 1; i < nsegs; i++)
+        cat_cmd(base, CMDFULL_CAP, &off, "[seg%d]", i);
+    cat_cmd(base, CMDFULL_CAP, &off, "concat=n=%d:v=1:a=0,format=yuv420p[vout]", nsegs);
+
+    const char *tt = NULL;
+    char tn[32];
+    const char *font = title_font_path();
+    if (font) {
+        tt = tn;
+        if (!title_text(tn, sizeof(tn), time(NULL)))
+            tt = NULL;
+    }
+    if (tt && font)
+        cat_cmd(base, CMDFULL_CAP, &off,
+                ";[vout]drawtext=fontfile='%s':text='%s':fontsize=%d:fontcolor=white:"
+                "borderw=3:bordercolor=black@0.6:x=(w-text_w)/2:y=(h-text_h)/2"
+                ":alpha='if(lt(t,0.5),t/0.5,if(lt(t,3.2),1,if(lt(t,3.8),(3.8-t)/0.6,0)))'[vt]",
+                font, tt, (int)(VID_H * 0.13));
+    else
+        cat_cmd(base, CMDFULL_CAP, &off, ";[vout]null[vt]");
+    cat_cmd(base, CMDFULL_CAP, &off, "\"");
+
+    char *cmd = xmalloc(CMDFULL_CAP);
+    snprintf(cmd, CMDFULL_CAP, "%s", base);
+    off = strlen(cmd);
+    cat_cmd(cmd, CMDFULL_CAP, &off,
+            " -map [vt] -map %d:a -c:v libx264 -crf 19 -preset faster -pix_fmt yuv420p "
+            "-c:a aac -b:a 192k -t %.3f -movflags +faststart %s",
+            nmix, p->total, qout);
+    printf("=== rendering video overlay: %d segments x %.2fs, %d sources, %dx%d @ %dfps ===\n",
+           nsegs, p->cut, ns, VID_W, VID_H, VID_FPS);
+    fflush(stdout);
+    if (system(cmd) != 0) die("video overlay render failed");
+    free(cmd);
+    free(base);
+    free(cnt);
+    free(next);
+    free(minin);
+    double d = ffprobe_duration_file(out);
+    if (d > 0) printf("%-40s %.1f s (%.1f min)\n", out, d, d / 60.0);
+}
+
+static int run_videos_only(const Cfg *cfg, int want)
+{
+    char mix[700];
+    snprintf(mix, sizeof(mix), "%s_mix.wav", cfg->out_prefix);
+    double total = ffprobe_duration_file(mix);
+    if (total <= 0.0) die("--video-only needs an existing %s", mix);
+    VidLib vl = { 0 };
+    load_videos(&vl, cfg->vid_dir);
+    if (vl.n == 0) {
+        vidlib_free(&vl);
+        return 0;
+    }
+    printf("=== videos only ===\n");
+    VidPlan vp;
+    plan_vids(&vp, &vl, want, cfg->vidcut, total, cfg->vidlayers);
+    write_vid_plan(cfg, &vp);
+    if (!cfg->dry_run) render_vids(cfg, &vp);
+    printf("Done! Output: %s_vids.mp4 (segments %d, cut %.1fs, audio %s)\n",
+           cfg->out_prefix, vp.n, cfg->vidcut, mix);
+    vid_plan_free(&vp);
+    vidlib_free(&vl);
+    return 0;
+}
+
 static void expand_tilde(char *dst, size_t cap, const char *val)
 {
     if (val[0] == '~' && (val[1] == '/' || val[1] == '\0')) {
@@ -1324,8 +1755,8 @@ static void load_conf(Cfg *cfg)
         else if (strcmp(key, "fld") == 0) cfg->fld_dir = xstrdup(exp);
         else if (strcmp(key, "tj") == 0) snprintf(cfg->tj_path, sizeof(cfg->tj_path), "%s", exp);
         else if (strcmp(key, "img") == 0) cfg->img_dir = xstrdup(exp);
-        else if (strcmp(key, "vid") == 0) { /* gram key, unused here */ }
-        else die("%s:%d: unknown key '%s' (expected mus|fld|img|tj|vid)", path, ln, key);
+        else if (strcmp(key, "vid") == 0) cfg->vid_dir = xstrdup(exp);
+        else die("%s:%d: unknown key '%s' (expected mus|fld|img|vid|tj)", path, ln, key);
     }
     fclose(fp);
 }
@@ -1350,6 +1781,15 @@ static void usage(const char *prog)
             "  -d, --slide-days N  only photos from the last N days (default 14, 0=all)\n"
             "  -m, --slide-mb MB  fill the slideshow mp4 to ~MB MB (2-pass VBR, auto\n"
             "                    res/bitrate; hard cuts, no transitions between photos)\n"
+            "  -v, --video [N]   overlay a fast-cut video montage on the mix: N caps\n"
+            "                    the distinct videos used (default: every video in the\n"
+            "                    video library; 0 = all).  Output is %dx%d @ %dfps,\n"
+            "                    sources scaled to fit with pillarbox bars, layered via\n"
+            "                    the ffmpeg overlay effect\n"
+            "      --no-video    no video overlay\n"
+            "      --video-only  video overlay for an existing <prefix>_mix.wav\n"
+            "      --vidlayers N overlay inset clips per cut (1..3, default %d)\n"
+            "      --vidcut SEC  seconds per cut of the montage (default %.1f)\n"
             "      --dense N      make the sound texture Nx denser (more layers per\n"
             "                    movement, default 3, 1..8)\n"
             "      --no-slide    no slideshow video\n"
@@ -1363,9 +1803,9 @@ static void usage(const char *prog)
             "  mus=DIR           music library (required)\n"
             "  fld=DIR           field-recording library (required)\n"
             "  img=DIR           photo library for slides (default ~/Dcim)\n"
-            "  tj=PATH           tj renderer (default tj/ submodule; env MICHACKA_TJ wins)\n"
-            "  vid=DIR           gram key, accepted and ignored here\n",
-            prog);
+            "  vid=DIR           video library for the overlay montage (default ~/videos)\n"
+            "  tj=PATH           tj renderer (default tj/ submodule; env MICHACKA_TJ wins)\n",
+            prog, VID_W, VID_H, VID_FPS, VID_LAYERS_DEFAULT, VID_CUT_DEFAULT);
 }
 
 int main(int argc, char *argv[])
@@ -1376,6 +1816,9 @@ int main(int argc, char *argv[])
     cfg.slide = -1;
     cfg.slide_days = 14;
     cfg.dense = 3;
+    cfg.video = -1;
+    cfg.vidcut = VID_CUT_DEFAULT;
+    cfg.vidlayers = VID_LAYERS_DEFAULT;
     snprintf(cfg.tj_path, sizeof(cfg.tj_path), "tj/tj");
 
     int pos = 0;
@@ -1437,6 +1880,42 @@ int main(int argc, char *argv[])
             if (end == dv || *end != '\0' || v < 0 || v > 3650)
                 die("--slide-days must be an integer 0..3650 (0 = all photos)");
             cfg.slide_days = (int)v;
+            i++;
+        } else if (strcmp(a, "--video") == 0 || strcmp(a, "-v") == 0) {
+            cfg.video = 0;
+            if (i + 1 < argc) {
+                const char *vv = argv[i + 1];
+                char *end;
+                errno = 0;
+                long v = strtol(vv, &end, 10);
+                if (end != vv && *end == '\0' && v >= 0 && v <= 1000) {
+                    cfg.video = (int)v;
+                    i++;
+                }
+            }
+        } else if (strcmp(a, "--no-video") == 0) {
+            cfg.video = -1;
+        } else if (strcmp(a, "--video-only") == 0) {
+            cfg.video_only = 1;
+        } else if (strcmp(a, "--vidlayers") == 0) {
+            if (i + 1 >= argc) die("--vidlayers requires a value");
+            const char *lv = argv[i + 1];
+            char *end;
+            errno = 0;
+            long v = strtol(lv, &end, 10);
+            if (end == lv || *end != '\0' || v < 1 || v > 3)
+                die("--vidlayers must be an integer 1..3 (overlay insets per cut)");
+            cfg.vidlayers = (int)v;
+            i++;
+        } else if (strcmp(a, "--vidcut") == 0) {
+            if (i + 1 >= argc) die("--vidcut requires a value");
+            const char *cv = argv[i + 1];
+            char *end;
+            errno = 0;
+            double v = strtod(cv, &end);
+            if (end == cv || *end != '\0' || v < 0.2 || v > 60.0)
+                die("--vidcut must be 0.2..60 (seconds per cut of the montage)");
+            cfg.vidcut = v;
             i++;
         } else if (strcmp(a, "--dense") == 0) {
             if (i + 1 >= argc) die("--dense requires a value");
@@ -1508,6 +1987,13 @@ int main(int argc, char *argv[])
         cfg.img_dir = home_img;
     }
 
+    char home_vid[1024];
+    if (!cfg.vid_dir) {
+        const char *home = getenv("HOME");
+        snprintf(home_vid, sizeof(home_vid), "%s/videos", home ? home : ".");
+        cfg.vid_dir = home_vid;
+    }
+
     if (!cfg.out_prefix[0]) {
         int mins = (int)lround(cfg.parts * part_len / 60.0);
         snprintf(cfg.out_prefix, sizeof(cfg.out_prefix), "michacka_%s_%dmin",
@@ -1521,8 +2007,11 @@ int main(int argc, char *argv[])
     rng_state = cfg.seed;
     for (int i = 0; i < 8; i++) rnd_next();
 
-    if (cfg.slide_only)
-        return run_slides_only(&cfg, cfg.slide >= 0 ? cfg.slide : -1);
+    if (cfg.slide_only || cfg.video_only) {
+        if (cfg.slide_only) run_slides_only(&cfg, cfg.slide >= 0 ? cfg.slide : -1);
+        if (cfg.video_only) run_videos_only(&cfg, cfg.video >= 0 ? cfg.video : -1);
+        return 0;
+    }
 
     resolve_tj(&cfg);
 
@@ -1614,6 +2103,19 @@ int main(int argc, char *argv[])
             for (int i = 0; i < imgs.n; i++) free(imgs.v[i]);
             free(imgs.v);
         }
+        if (cfg.video >= 0) {
+            VidLib vl = { 0 };
+            load_videos(&vl, cfg.vid_dir);
+            if (vl.n > 0) {
+                VidPlan vp;
+                plan_vids(&vp, &vl, cfg.video, cfg.vidcut,
+                          part_len * (double)cfg.parts, cfg.vidlayers);
+                write_vid_plan(&cfg, &vp);
+                printf("dry-run: videos plan written (segments %d), no video rendered.\n", vp.n);
+                vid_plan_free(&vp);
+            }
+            vidlib_free(&vl);
+        }
         printf("dry-run: EDLs written, no audio rendered.\n");
         return 0;
     }
@@ -1644,6 +2146,25 @@ int main(int argc, char *argv[])
         free(imgs.v);
     }
 
+    int rendered_vids = 0;
+    if (cfg.video >= 0) {
+        VidLib vl = { 0 };
+        load_videos(&vl, cfg.vid_dir);
+        if (vl.n > 0) {
+            char mix[700];
+            snprintf(mix, sizeof(mix), "%s_mix.wav", cfg.out_prefix);
+            double total = ffprobe_duration_file(mix);
+            if (total <= 0.0) total = part_len * (double)cfg.parts;
+            VidPlan vp;
+            plan_vids(&vp, &vl, cfg.video, cfg.vidcut, total, cfg.vidlayers);
+            write_vid_plan(&cfg, &vp);
+            render_vids(&cfg, &vp);
+            rendered_vids = 1;
+            vid_plan_free(&vp);
+        }
+        vidlib_free(&vl);
+    }
+
     cleanup_parts(&cfg);
 
     for (int p = 0; p < cfg.parts; p++) {
@@ -1659,6 +2180,7 @@ int main(int argc, char *argv[])
 
     printf("Done! Output: %s_mix.{wav,flac,mp3}", cfg.out_prefix);
     if (rendered_slides) printf(" + %s_slides.mp4", cfg.out_prefix);
+    if (rendered_vids) printf(" + %s_vids.mp4", cfg.out_prefix);
     printf("\nReproduce with: ./michacka %s %llu\n",
            st->name, (unsigned long long)cfg.seed);
     return 0;
